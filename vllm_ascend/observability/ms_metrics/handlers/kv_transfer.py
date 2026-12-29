@@ -32,7 +32,6 @@ running.
 from typing import Any
 
 import regex as re
-
 from vllm_ascend.observability.ms_metrics.handlers.common import (
     MetricSpec,
     MetricType,
@@ -82,9 +81,11 @@ _CLASS_LABELS = {
     "MooncakeLayerwiseConnector": "mooncake_layerwise",
     "MooncakeLayerwiseConnectorScheduler": "mooncake_layerwise",
     "MooncakeHybridConnector": "mooncake_hybrid",
+    "MooncakePDHeterogeneousConnector": "mooncake_v2",
     "MooncakePullConnector": "mooncake_pull",
     "MooncakePushConnector": "mooncake_push",
     "MooncakeConnectorV2": "mooncake_v2",
+    "MooncakeSFACompatibleConnector": "mooncake_v2",
     "AscendStoreConnector": "ascend_store",
     "BaseKVPoolScheduler": "ascend_store",
     "KVPoolScheduler": "ascend_store",
