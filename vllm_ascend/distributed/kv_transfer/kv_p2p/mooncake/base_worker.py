@@ -71,9 +71,7 @@ from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
-    from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
-        MooncakeHeterogeneousAdapter,
-    )
+    from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.converter.deepseek_v4 import DeepSeekV4Converter
 
 
 def _is_component_major_mla_binding(spec: KVCacheSpec, caches: tuple[torch.Tensor, ...]) -> bool:
@@ -325,7 +323,8 @@ class MooncakeTransferAddressMixin:
 class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     """Worker implementation shared by Mooncake transfer modes."""
 
-    transfer_policy: "MooncakeHeterogeneousAdapter | None" = None
+    converter_key = ''
+    converter: "DeepSeekV4Converter | None" = None
 
     @staticmethod
     def _get_transfer_max_workers(vllm_config: VllmConfig, default: int = 32) -> int:
@@ -720,18 +719,17 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 )
 
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
-        transfer_layout = None
-        if self.transfer_policy is not None:
-            transfer_layout = self.transfer_policy.register(
-                self.vllm_config,
-                self.kv_cache_config,
+        if self.converter_key and self.kv_transfer_config.is_kv_consumer:
+            from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.converter.registry import get_converter
+
+            self.converter = get_converter(self.converter_key)(
                 kv_caches,
                 layer_names,
                 group_indices,
-                kv_caches_base_addr,
-                register_regions,
-                self.engine,
+                len(self.kv_cache_config.kv_cache_groups),
             )
+            register_regions.ptrs.append(self.converter.registered_base_addr)
+            register_regions.lengths.append(self.converter.registered_size_bytes)
         validate_register_region_count(register_regions)
         self._register_transfer_buffers(register_regions.ptrs, register_regions.lengths)
 
@@ -754,7 +752,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             dcp_sharded=layer_dcp_sharded,
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
-            transfer_layout=transfer_layout,
+            pd_heterogeneous_covertKey=self.converter_key,
         )
         self.transfer_metadata = transfer_metadata
         self.xfer_handshake_metadata = transfer_metadata

@@ -1485,11 +1485,39 @@ def test_execute_bucket_calls_mooncake_and_raises_on_negative_return() -> None:
     thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
     thread.engine.batch_transfer_sync_read.assert_called_once_with("10.0.0.1:9000", [1000], [2000], [128])
     post_read.assert_called_once_with()
-
     thread.engine.batch_transfer_sync_read.return_value = -1
     with pytest.raises(RuntimeError, match="transfer failed"):
         thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
     post_read.assert_called_once_with()
+
+
+def test_execute_bucket_aggregates_heterogeneous_read_before_conversion() -> None:
+    target = torch.empty((16, 4, 1, 512), dtype=torch.bfloat16)
+    staging = torch.empty(64 * 512 * torch.bfloat16.itemsize, dtype=torch.uint8)
+    converter = MagicMock()
+    converter.get_target_cache.return_value = target
+    converter.requires_conversion.return_value = True
+    converter.map_blocks.return_value = ([2], [3])
+    converter.staging_buffers.return_value = (staging,)
+    converter.max_source_rows = 64
+    converter.staging_lock = threading.RLock()
+
+    thread = make_thread(engine=MagicMock(), converter=converter)
+    thread.local_metadata = replace(thread.local_metadata, dcp_sharded=[False])
+    remote = make_pp_metadata(
+        block_shapes=[[(16, 512)]],
+        block_lens=[[16 * 512 * torch.bfloat16.itemsize]],
+        block_strides=[[16 * 512 * torch.bfloat16.itemsize]],
+        dcp_sharded=[False],
+        pcp_tp_base_addrs={0: {0: [[0x10000]]}},
+    )
+    thread.engine.batch_transfer_sync_read.return_value = 0
+
+    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, {0: {(0, 0): [("request", [2], [3])]}})
+
+    thread.engine.batch_transfer_sync_read.assert_called_once()
+    assert thread.engine.batch_transfer_sync_read.call_args.args[1] == "10.0.0.1:9000"
+    converter.convert.assert_called_once()
 
 
 def test_execute_bucket_uses_selected_pcp_endpoint_and_addresses() -> None:
@@ -1601,6 +1629,46 @@ def test_connector_worker_exposes_finished_and_invalid_blocks() -> None:
 
 class _StopWorkerLoop(BaseException):
     """Stop the worker's unbounded queue loop after one test iteration."""
+
+
+def test_heterogeneous_bucket_reads_into_registered_staging_before_conversion() -> None:
+    target = torch.empty((32, 4, 1, 512), dtype=torch.bfloat16)
+    staging = torch.empty(64 * 512 * torch.bfloat16.itemsize, dtype=torch.uint8)
+    converter = MagicMock()
+    converter.get_target_cache.return_value = target
+    converter.requires_conversion.return_value = True
+    converter.map_blocks.return_value = ([2], [3])
+    converter.staging_buffers.return_value = (staging,)
+    converter.max_source_rows = 64
+    converter.staging_lock = threading.RLock()
+    operations: list[str] = []
+    converter.convert.side_effect = lambda *_args: operations.append("convert")
+
+    thread = make_thread(engine=MagicMock(), converter=converter, layer_names=["layer.k_cache"])
+    thread.local_metadata = replace(thread.local_metadata, layer_names=["layer.k_cache"], dcp_sharded=[False])
+    remote = make_pp_metadata(
+        layer_names=["layer.k_cache"],
+        layer_block_sizes=[4],
+        block_shapes=[[(16, 512)]],
+        block_lens=[[16 * 512 * torch.bfloat16.itemsize]],
+        block_strides=[[16 * 512 * torch.bfloat16.itemsize]],
+        dcp_sharded=[False],
+        pcp_tp_base_addrs={0: {0: [[0x10000]]}},
+    )
+
+    def submit_read(*_args: object) -> int:
+        operations.append("read")
+        return 0
+
+    with patch.object(pull_worker, "batch_transfer_sync_read", side_effect=submit_read) as batch_read:
+        thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, {0: {(0, 0): [("request", [2], [3])]}})
+
+    batch_read.assert_called_once()
+    assert batch_read.call_args.args[2].tolist() == [0x10000 + 3 * 16 * 512 * 2]
+    assert batch_read.call_args.args[3].tolist() == [staging.data_ptr()]
+    assert batch_read.call_args.args[4].tolist() == [4 * 512 * 2]
+    assert operations == ["read", "convert"]
+    converter.map_blocks.assert_called_once()
 
 
 def test_get_remote_metadata_fetches_once_and_populates_layout_cache(

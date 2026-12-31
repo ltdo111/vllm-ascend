@@ -51,7 +51,7 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     handshake_port: int = 0
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
-    transfer_layout: bytes | None = None
+    pd_heterogeneous_covertKey: str = ""
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -107,7 +107,7 @@ class MooncakeTPTransferMetadata:
     kv_caches_base_addr: list[list[int]]
     local_ip: str
     handshake_port: int
-    transfer_layout: bytes | None = None
+    pd_heterogeneous_covertKey: str = ""
 
 
 @dataclass(frozen=True)

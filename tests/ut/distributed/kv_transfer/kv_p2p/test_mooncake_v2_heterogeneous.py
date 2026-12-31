@@ -1,152 +1,99 @@
 # SPDX-License-Identifier: Apache-2.0
+'''Focused tests for direct Mooncake V2 DSA conversion.'''
 
+import inspect
 from types import SimpleNamespace
+from unittest.mock import patch
 
-import msgspec
 import pytest
 import torch
 
-from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
-    STAGING_ALIGNMENT_BYTES,
-    MooncakeHeterogeneousAdapter,
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.converter.deepseek_v4 import (
+    CONVERTER_KEY,
+    DeepSeekV4Converter,
+    map_blocks,
 )
-from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.cache_schemas.deepseek_v4 import (
-    DEEPSEEK_V4_FLASH_FP8_PACKED,
-    DEEPSEEK_V4_FLASH_INT8_BF16,
-    DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8,
-)
-from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import (
-    LAYOUT_METADATA_VERSION,
-    KVCacheTensorLayout,
-    LayoutOffer,
-    WorkerLayout,
-)
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.converter.registry import get_converter
 
 
-def test_layout_offer_negotiates_only_registered_directional_route():
-    source = LayoutOffer(LAYOUT_METADATA_VERSION, DEEPSEEK_V4_FLASH_INT8_BF16)
-    target = LayoutOffer(LAYOUT_METADATA_VERSION, DEEPSEEK_V4_FLASH_FP8_PACKED)
-    reply = source.reply(msgspec.msgpack.encode(target), b"metadata")
-
-    decoded_source, metadata = target.unwrap(reply)
-
-    assert decoded_source == source
-    assert metadata == b"metadata"
-    with pytest.raises(ValueError, match="Unsupported KV transfer"):
-        LayoutOffer(LAYOUT_METADATA_VERSION, "unknown.layout.v1").reply(msgspec.msgpack.encode(target), b"metadata")
-
-
-def test_layout_offer_rejects_version_and_identity_mismatch():
-    source = LayoutOffer(LAYOUT_METADATA_VERSION, DEEPSEEK_V4_FLASH_INT8_BF16)
-    target = LayoutOffer(LAYOUT_METADATA_VERSION, DEEPSEEK_V4_FLASH_FP8_PACKED)
-    reply = source.reply(msgspec.msgpack.encode(target), b"metadata")
-    wrong_target = LayoutOffer(LAYOUT_METADATA_VERSION, DEEPSEEK_V4_FLASH_INT8_BF16)
-
-    with pytest.raises(ValueError, match="Inconsistent Mooncake KV layout"):
-        wrong_target.unwrap(reply)
-    with pytest.raises(ValueError, match="Unsupported KV layout handshake version"):
-        LayoutOffer(LAYOUT_METADATA_VERSION - 1, source.kind).route_to(target)
-
-
-def test_worker_layout_msgpack_round_trip_keeps_per_component_geometry():
-    layout = WorkerLayout(
-        version=LAYOUT_METADATA_VERSION,
-        kind=DEEPSEEK_V4_FLASH_INT8_BF16,
-        group_sizes=[32],
-        layers={
-            "layer.k_cache": [
-                KVCacheTensorLayout(
-                    name="layer.k_cache",
-                    region_index=0,
-                    offset=64,
-                    shape=[64, 32, 1, 512],
-                    stride=[16384, 512, 512, 1],
-                    dtype="torch.bfloat16",
-                    group_ids=[0],
-                    tensor_index=0,
-                )
-            ]
-        },
+def _metadata(*, block_ids: list[int], full_ids: list[int], remote: bool = False):
+    return SimpleNamespace(
+        num_blocks=16,
+        group_indices=[0],
+        layer_block_sizes=[4],
+        local_block_ids=[block_ids] if not remote else None,
+        local_full_block_ids=[full_ids] if not remote else None,
+        remote_block_ids=[block_ids] if remote else None,
+        remote_num_prompt_tokens=8,
     )
 
-    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(layout), type=WorkerLayout)
 
-    assert decoded == layout
-
-
-def test_v2_policy_uses_registered_model_strategy_without_connector_branches():
-    policy = MooncakeHeterogeneousAdapter()
-
-    assert len(policy.strategies) == 1
-    assert policy.strategies[0].target_kind == DEEPSEEK_V4_FLASH_FP8_PACKED
-    assert policy.strategies[0].converter_key == DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8
+def test_converter_registry_uses_configured_dtype_key():
+    assert CONVERTER_KEY == 'int8_bf16_fp8_packed'
+    assert get_converter(CONVERTER_KEY) is DeepSeekV4Converter
+    with pytest.raises(ValueError, match='No heterogeneous KV converter registered'):
+        get_converter('unknown')
 
 
-
-def test_staging_allocation_is_aligned_and_partitions_registered_storage():
-    staging_size = 4096
-    buffer_count = 3
-    allocation = MooncakeHeterogeneousAdapter.allocate_staging(
-        torch.device("cpu"), staging_size, buffer_count
+def test_map_blocks_aligns_different_prefixes_without_relabeling_pages():
+    local = _metadata(block_ids=[7], full_ids=[2, 7])
+    remote = _metadata(block_ids=[3, 8], full_ids=[], remote=True)
+    request = SimpleNamespace(
+        local_block_ids=local.local_block_ids,
+        local_full_block_ids=local.local_full_block_ids,
+        remote_block_ids=remote.remote_block_ids,
+        remote_num_prompt_tokens=8,
     )
-    assert allocation.registered_base_addr % STAGING_ALIGNMENT_BYTES == 0
-    assert allocation.registered_size_bytes == staging_size * buffer_count
-    assert [buffer.numel() for buffer in allocation.buffers] == [staging_size] * buffer_count
-    assert [buffer.data_ptr() for buffer in allocation.buffers] == [
-        allocation.registered_base_addr + index * staging_size
-        for index in range(buffer_count)
-    ]
+
+    assert map_blocks(local, remote, (0, 0), request) == ([7], [8])
 
 
-def test_worker_layout_validation_rejects_component_outside_registered_page():
-    view = KVCacheTensorLayout(
-        name="layer.k_cache", region_index=0, offset=0, shape=[2, 4],
-        stride=[4, 1], dtype="torch.uint8", group_ids=[0], tensor_index=0,
+def test_map_blocks_rejects_unaligned_page_boundary():
+    local = _metadata(block_ids=[7], full_ids=[2, 7])
+    remote = _metadata(block_ids=[8], full_ids=[], remote=True)
+    remote.layer_block_sizes = [6]
+    request = SimpleNamespace(
+        local_block_ids=local.local_block_ids,
+        local_full_block_ids=local.local_full_block_ids,
+        remote_block_ids=remote.remote_block_ids,
+        remote_num_prompt_tokens=8,
     )
-    layout = WorkerLayout(
-        version=LAYOUT_METADATA_VERSION,
-        kind=DEEPSEEK_V4_FLASH_INT8_BF16,
-        group_sizes=[4],
-        layers={"layer.k_cache": [view]},
-    )
-    metadata = SimpleNamespace(
-        layer_names=["layer.k_cache"], group_indices=[0], num_blocks=2,
-        block_size_scales=[[1]], block_strides=[[4]],
-    )
-    layout.validate(metadata, [0], [[4096]])
-    invalid_view = msgspec.structs.replace(view, offset=1)
-    invalid_layout = msgspec.structs.replace(
-        layout, layers={"layer.k_cache": [invalid_view]}
-    )
-    with pytest.raises(ValueError, match="Invalid page stride or extent"):
-        invalid_layout.validate(metadata, [0], [[4096]])
+
+    with pytest.raises(ValueError, match='Unaligned DSA prefix'):
+        map_blocks(local, remote, (0, 0), request)
 
 
-def test_v2_policy_rejects_peer_without_versioned_worker_layout():
-    view = KVCacheTensorLayout(
-        name="layer.k_cache", region_index=0, offset=0, shape=[2, 4],
-        stride=[4, 1], dtype="torch.uint8", group_ids=[0], tensor_index=0,
-    )
-    layout = WorkerLayout(
-        version=LAYOUT_METADATA_VERSION,
-        kind=DEEPSEEK_V4_FLASH_INT8_BF16,
-        group_sizes=[4],
-        layers={"layer.k_cache": [view]},
-    )
-    local = SimpleNamespace(
-        layer_names=["layer.k_cache"], group_indices=[0], num_blocks=2,
-        block_size_scales=[[1]], block_strides=[[4]],
-        kv_caches_base_addr=[[4096]],
-    )
-    remote = SimpleNamespace(metadata_by_pp_rank={
-        0: SimpleNamespace(metadata_by_pcp_rank={
-            0: SimpleNamespace(metadata_by_tp_rank={
-                0: SimpleNamespace(transfer_layout=None)
-            })
-        })
-    })
-    policy = MooncakeHeterogeneousAdapter(strategies=())
-    policy.target = layout
-    policy.offer = LayoutOffer(LAYOUT_METADATA_VERSION, layout.kind)
-    with pytest.raises(ValueError, match="requires a versioned layout"):
-        policy.resolve_peer_plan(local, remote, {}, {})
+def test_converter_is_pure_and_does_not_submit_reads():
+    target = torch.empty((16, 4, 1, 512), dtype=torch.bfloat16)
+    converter = DeepSeekV4Converter({'layer.state': target}, ['layer.state'], [0], 1)
+
+    assert 'engine' not in inspect.signature(DeepSeekV4Converter).parameters
+    assert not hasattr(converter, 'engine')
+    assert not hasattr(converter, 'transfer_bucket')
+    assert 'batch_transfer_sync_read' not in inspect.getsource(DeepSeekV4Converter)
+
+
+def test_converter_writes_canonical_bf16_rows_from_staging():
+    target = torch.zeros((16, 4, 1, 512), dtype=torch.bfloat16)
+    source = torch.arange(2 * 512, dtype=torch.bfloat16).view(2, 512)
+    converter = DeepSeekV4Converter({'layer.state': target}, ['layer.state'], [0], 1)
+
+    converter.convert([source], target, [(3, 0, 2, 1, 2)])
+
+    torch.testing.assert_close(target[2, 1, 0], source[0])
+    torch.testing.assert_close(target[2, 2, 0], source[1])
+
+
+def test_indexer_conversion_keeps_128_element_canonical_rows():
+    target = torch.empty((16, 4, 1, 132), dtype=torch.uint8)
+    converter = DeepSeekV4Converter({'layer.state': torch.empty((16, 4, 1, 512), dtype=torch.bfloat16)}, ['layer.state'], [0], 1)
+    quant = torch.arange(256, dtype=torch.int16).to(torch.int8).view(2, 128)
+    scale = torch.tensor([1.0, 0.5], dtype=torch.float16)
+
+    with patch.object(torch.ops._C_ascend, 'indexer_compress_epilog_v2', create=True) as kernel:
+        converter._transfer_indexer(quant, scale, target, [(3, 0, 2, 1, 2)])
+
+    canonical = kernel.call_args.kwargs['x']
+    assert canonical.shape == (2, 128)
+    torch.testing.assert_close(canonical[0], quant[0].to(torch.bfloat16))
+    torch.testing.assert_close(canonical[1], quant[1].to(torch.bfloat16) * 0.5)

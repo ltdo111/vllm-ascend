@@ -70,6 +70,19 @@ def _uses_memfabric(transfer: KVTransferConfig) -> bool:
     return transfer.kv_connector == "MooncakeConnectorV2" and extra_config.get("transfer_backend") == "memfabric"
 
 
+def _get_heterogeneous_converter_key(transfer: KVTransferConfig) -> str | None:
+    extra_config = transfer.kv_connector_extra_config or {}
+    enabled = extra_config.get("enable_heterogeneous_kv_transfer", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("enable_heterogeneous_kv_transfer must be a JSON boolean")
+    if not enabled:
+        return None
+    converter_key = extra_config.get("covert_key")
+    if not isinstance(converter_key, str) or not converter_key.strip():
+        raise ValueError("covert_key must be a non-empty string when heterogeneous KV transfer is enabled")
+    return converter_key
+
+
 class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     """Common facade for the Mooncake scheduler and worker implementations."""
 
@@ -273,18 +286,12 @@ class MooncakePullConnector(MooncakeBaseConnector):
         if _uses_memfabric(transfer):
             return _MemFabricPullWorker(vllm_config, str(self.engine_id), kv_cache_config)
         worker = MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
-        if (transfer.kv_connector_extra_config or {}).get("enable_heterogeneous_kv_transfer", False):
-            from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
-                MooncakeHeterogeneousAdapter,
-            )
-            from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging_config import (
-                HeterogeneousStagingConfig,
-            )
+        converter_key = _get_heterogeneous_converter_key(transfer)
+        if converter_key is not None:
+            from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.converter.registry import get_converter
 
-            staging = HeterogeneousStagingConfig.from_extra_config(transfer.kv_connector_extra_config or {})
-            if not transfer.is_kv_consumer:
-                logger.warning("Heterogeneous staging configuration has no effect on a KV producer")
-            worker.transfer_policy = MooncakeHeterogeneousAdapter(staging=staging)
+            get_converter(converter_key)
+            worker.converter_key = converter_key
         return worker
 
 
@@ -370,25 +377,11 @@ class MooncakeConnectorV2(MooncakeBaseConnector):
 
     @staticmethod
     def _get_connector_cls(transfer: KVTransferConfig, *, use_hisparse: bool = False) -> type[MooncakeBaseConnector]:
-        from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging_config import (
-            HETEROGENEOUS_CONFIG_KEY,
-            HeterogeneousStagingConfig,
-        )
-
         extra_config = transfer.kv_connector_extra_config or {}
         enabled = extra_config.get("enable_heterogeneous_kv_transfer", False)
         if not isinstance(enabled, bool):
             raise ValueError("enable_heterogeneous_kv_transfer must be a JSON boolean")
-        if enabled:
-            # Fail while the engine is still starting rather than on the first
-            # remote READ.
-            HeterogeneousStagingConfig.from_extra_config(extra_config)
-        elif extra_config.get(HETEROGENEOUS_CONFIG_KEY) is not None:
-            logger.warning(
-                "kv_connector_extra_config.%s is ignored because "
-                "enable_heterogeneous_kv_transfer is not enabled",
-                HETEROGENEOUS_CONFIG_KEY,
-            )
+        _get_heterogeneous_converter_key(transfer)
         if enabled and (
             extra_config.get("use_layerwise", False)
             or extra_config.get("transfer_backend") == "memfabric"
