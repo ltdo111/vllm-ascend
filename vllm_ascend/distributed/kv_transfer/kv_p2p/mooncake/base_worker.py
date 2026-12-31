@@ -721,12 +721,20 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
         if self.converter_key and self.kv_transfer_config.is_kv_consumer:
             from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.converter.registry import get_converter
+            from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging_config import (
+                HeterogeneousStagingConfig,
+            )
 
+            staging_config = HeterogeneousStagingConfig.from_extra_config(
+                self.kv_transfer_config.kv_connector_extra_config
+            )
             self.converter = get_converter(self.converter_key)(
                 kv_caches,
                 layer_names,
                 group_indices,
                 len(self.kv_cache_config.kv_cache_groups),
+                staging_buffer_count=staging_config.buffer_count,
+                staging_batch_blocks=staging_config.effective_batch_blocks,
             )
             register_regions.ptrs.append(self.converter.registered_base_addr)
             register_regions.lengths.append(self.converter.registered_size_bytes)

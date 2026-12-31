@@ -15,23 +15,48 @@ Set these fields in `kv_connector_extra_config` on both services:
 }
 ```
 
-The key identifies the P-side `int8_bf16` cache and the D-side `fp8_packed`
-cache. The converter must be registered on the D worker. Missing or different
-keys fail the metadata handshake before KV transfer begins.
+The key identifies the P-side cache representation and the D-side cache
+representation. The converter must be registered on the D worker. Missing or
+different keys fail the metadata handshake before KV transfer begins.
+
+The D-side worker may additionally set a `heterogeneous` object in
+`kv_connector_extra_config` to size its staging pool:
+
+```json
+{
+  "heterogeneous": {
+    "staging_buffer_count": 8,
+    "staging_batch_blocks": 64
+  }
+}
+```
+
+`staging_buffer_count` accepts integers from 1 to 32 (default 8), and
+`staging_batch_blocks` accepts integers from 1 to 512 (default 64). The batch
+size is measured in KV blocks. With one staging buffer, the effective batch is
+one block to keep the serialized path bounded; multiple buffers allow an NPU
+conversion to overlap the next Mooncake read. These values do not participate
+in the producer/consumer handshake.
 
 ## Transfer Flow
 
 The producer publishes `pd_heterogeneous_covertKey` in the existing Mooncake
 metadata. It does not send a separate layout description. The consumer reuses
 the normal V2 cache metadata and maps the request's source and destination pages.
-MooncakeConnectorV2 aggregates compatible cache ranges into the normal batch
-READ path. For an explicitly supported heterogeneous pair, it submits READs to
+For a supported heterogeneous pair, the pull worker submits Mooncake READs into
 the converter's registered staging buffers and then invokes the converter to
-materialize the D-side cache. The converter performs no Mooncake READ itself.
+write the D-side cache. The converter itself does not issue Mooncake READs.
 
-The supported path requires paired layers to use the same cache group and
-unsharded, unscaled pages. Unsupported cache components fail before their
-conversion is submitted. Conversion failures are not retried as direct DMA.
+For DeepSeek V4, the converter handles INT8 indexer keys plus FP16 indexer
+scales, writing the FP8/FP32 indexer cache, and BF16 attention-cache rows,
+writing FP8 attention-cache rows. FP32 `compress_state` rows are not numerically
+converted: they use the normal direct-transfer path, which preserves their
+bytes. Unsupported indexer layouts, cache groups, sharding, or page scaling are
+rejected rather than silently treated as a supported conversion.
+
+The supported conversion path requires paired layers to use the same cache
+group and unsharded, unscaled pages. Conversion failures are not retried as
+direct DMA.
 
 ## Accuracy Validation
 

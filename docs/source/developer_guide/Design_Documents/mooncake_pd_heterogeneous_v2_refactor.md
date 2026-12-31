@@ -1,5 +1,10 @@
 ﻿# Mooncake PD 异构能力并入 V2：重构设计
 
+> 本文保留重构目标设计，部分抽象（例如通用 layout/plan/strategy 层）尚不
+> 属于当前实现。当前已落地的 DeepSeek V4 转换入口是
+> `pd_heterogeneous/converter/deepseek_v4.py`，Mooncake READ 与转换调度位于
+> `kv_p2p/mooncake/pull_worker.py`；不要将下文目标对象表述为现有运行时能力。
+
 ## 1. 目标与边界
 
 以 `MooncakeConnectorV2` 为唯一调度、握手、rank 拓扑、传输引擎和请求完成生命周期的所有者。PD 异构能力是 V2 pull path 的可选 transfer policy，而不是平行 connector。同 layout 且物理布局校验通过时继续使用原 V2 DMA；精确支持的 source/target layout pair 才使用 staging + conversion；未协商、schema 不兼容或没有 converter 时，在提交 READ 前拒绝。

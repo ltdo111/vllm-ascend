@@ -4,23 +4,34 @@
 from __future__ import annotations
 
 import math
-from threading import RLock
+from contextlib import nullcontext
+from dataclasses import dataclass
+from threading import Condition
 from typing import Any
 
 import torch
 
 from vllm_ascend.attention.utils import combine_cache_components
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging_config import (
+    DEFAULT_STAGING_BATCH_BLOCKS,
+    DEFAULT_STAGING_BUFFER_COUNT,
+)
 
 CONVERTER_KEY = 'int8_bf16_fp8_packed'
 DSA_KV_WIDTH = 512
 INDEXER_KEY_WIDTH = 128
 DSA_FP8_ROW_BYTES = 608
-MAX_BATCH_ROWS = 64
 STAGING_ALIGNMENT_BYTES = 2 * 1024 * 1024
 DSA_KV_ROW_BYTES = DSA_KV_WIDTH * torch.bfloat16.itemsize
 INDEXER_CANONICAL_ROW_BYTES = INDEXER_KEY_WIDTH * torch.bfloat16.itemsize
-DSA_KV_ROW_BYTES = DSA_KV_WIDTH * torch.bfloat16.itemsize
 STAGING_BYTES_PER_ROW = DSA_KV_ROW_BYTES + INDEXER_KEY_WIDTH + torch.float16.itemsize
+
+
+@dataclass
+class _StagingBufferState:
+    storage: torch.Tensor
+    stream: Any | None
+    ready_event: Any | None = None
 
 
 def map_blocks(local: Any, remote: Any, pair: tuple[int, int], request: Any) -> tuple[list[int], list[int]] | None:
@@ -85,8 +96,6 @@ def _source_item_size(name: str, component: int, block_shape: tuple[int, ...], b
         expected = (torch.int8.itemsize, torch.float16.itemsize)
         if component >= len(expected) or item_size != expected[component]:
             raise ValueError(f'Unsupported indexer source component {name}[{component}]')
-    elif item_size != torch.bfloat16.itemsize:
-        raise ValueError(f'Unsupported source element size for {name}[{component}]: {item_size}')
     return item_size
 
 
@@ -101,10 +110,18 @@ class DeepSeekV4Converter:
         layer_names: list[str],
         group_indices: list[int],
         group_count: int,
+        staging_buffer_count: int = DEFAULT_STAGING_BUFFER_COUNT,
+        staging_batch_blocks: int = DEFAULT_STAGING_BATCH_BLOCKS,
     ) -> None:
+        if not 1 <= staging_buffer_count <= 32:
+            raise ValueError('staging_buffer_count must be within [1, 32]')
+        if not 1 <= staging_batch_blocks <= 512:
+            raise ValueError('staging_batch_blocks must be within [1, 512]')
         if len(layer_names) != len(group_indices):
             raise ValueError('DSA layer and group metadata lengths do not match')
         self.caches = caches
+        self.staging_buffer_count = staging_buffer_count
+        self.staging_batch_blocks = staging_batch_blocks
         self.group_sizes = [0] * group_count
         for name, group in zip(layer_names, group_indices, strict=True):
             cache = caches[name]
@@ -115,19 +132,31 @@ class DeepSeekV4Converter:
         if not self.group_sizes or any(rows <= 0 for rows in self.group_sizes):
             raise ValueError('DSA cache group row metadata is incomplete')
 
-        self.max_batch_rows = max(self.group_sizes) * MAX_BATCH_ROWS
-        storage_size = self.max_batch_rows * STAGING_BYTES_PER_ROW
+        self.max_batch_rows = max(self.group_sizes) * staging_batch_blocks
+        self._buffer_size = self.max_batch_rows * STAGING_BYTES_PER_ROW
+        pool_size = self._buffer_size * staging_buffer_count
         first = next(iter(caches.values()))
         if isinstance(first, (list, tuple)):
             first = first[0]
         self._storage = torch.empty(
-            storage_size + STAGING_ALIGNMENT_BYTES, dtype=torch.uint8, device=first.device
+            pool_size + STAGING_ALIGNMENT_BYTES, dtype=torch.uint8, device=first.device
         )
         offset = (-self._storage.data_ptr()) % STAGING_ALIGNMENT_BYTES
-        self.staging = self._storage[offset : offset + storage_size]
+        self.staging = self._storage[offset : offset + pool_size]
         if self.staging.data_ptr() % STAGING_ALIGNMENT_BYTES:
             raise RuntimeError('DSA staging storage is not aligned')
-        self._staging_lock = RLock()
+        self._staging_states = []
+        for index in range(staging_buffer_count):
+            start = index * self._buffer_size
+            buffer = self.staging[start : start + self._buffer_size]
+            stream = (
+                torch.npu.Stream()
+                if staging_buffer_count > 1 and first.device.type == 'npu'
+                else None
+            )
+            self._staging_states.append(_StagingBufferState(buffer, stream))
+        self._staging_condition = Condition()
+        self._staging_free = list(self._staging_states)
 
     @property
     def registered_base_addr(self) -> int:
@@ -138,23 +167,56 @@ class DeepSeekV4Converter:
         return self.staging.numel()
 
     @property
-    def staging_lock(self) -> RLock:
-        return self._staging_lock
-
-    @property
     def max_source_rows(self) -> int:
         return self.max_batch_rows
+
+    def acquire_staging_buffer(self) -> _StagingBufferState:
+        with self._staging_condition:
+            while not self._staging_free:
+                self._staging_condition.wait()
+            index = next(
+                (i for i, state in enumerate(self._staging_free) if state.ready_event is None),
+                0,
+            )
+            state = self._staging_free.pop(index)
+            event = state.ready_event
+        if event is not None:
+            try:
+                event.synchronize()
+            except Exception:
+                with self._staging_condition:
+                    self._staging_free.append(state)
+                    self._staging_condition.notify()
+                raise
+            state.ready_event = None
+        return state
+
+    def release_staging_buffer(self, state: _StagingBufferState) -> Any | None:
+        event = None
+        if state.stream is not None:
+            event = torch.npu.Event()
+            event.record(state.stream)
+        elif state.storage.device.type == 'npu':
+            _synchronize_device()
+        state.ready_event = event
+        with self._staging_condition:
+            self._staging_free.append(state)
+            self._staging_condition.notify()
+        return event
 
     def get_target_cache(self, name: str) -> Any | None:
         return self.caches.get(name)
 
-    def staging_buffers(self, name: str) -> tuple[torch.Tensor, ...]:
+    def staging_buffers(
+        self, name: str, storage: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, ...]:
+        storage = self._staging_states[0].storage if storage is None else storage
         if 'indexer.k_cache' in name:
             quant_bytes = self.max_batch_rows * INDEXER_KEY_WIDTH
             scale_start = quant_bytes
             scale_end = scale_start + self.max_batch_rows * torch.float16.itemsize
-            return (self.staging[:quant_bytes], self.staging[scale_start:scale_end])
-        return (self.staging[: self.max_batch_rows * DSA_KV_ROW_BYTES],)
+            return (storage[:quant_bytes], storage[scale_start:scale_end])
+        return (storage[: self.max_batch_rows * DSA_KV_ROW_BYTES],)
 
     def requires_conversion(
         self, name: str, source_shapes: list[tuple[int, ...]], source_lengths: list[int]
@@ -162,17 +224,37 @@ class DeepSeekV4Converter:
         if name not in self.caches:
             return False
         targets = list(self.caches[name]) if isinstance(self.caches[name], (list, tuple)) else [self.caches[name]]
+        if len(source_shapes) != len(source_lengths):
+            raise ValueError(f'Mooncake component metadata is incomplete for {name}')
         source_sizes = [
             _source_item_size(name, index, shape, length)
             for index, (shape, length) in enumerate(zip(source_shapes, source_lengths, strict=True))
         ]
         if 'indexer.k_cache' in name:
+            if source_sizes != [torch.int8.itemsize, torch.float16.itemsize]:
+                raise ValueError(f'Unsupported indexer components for {name}: {source_sizes}')
+            if len(targets) not in (2, 3):
+                raise ValueError(f'Unsupported indexer target components for {name}')
+            if (
+                targets[0].dtype != torch.float8_e4m3fn
+                or targets[1].dtype != torch.float32
+                or math.prod(targets[0].shape[2:]) != INDEXER_KEY_WIDTH
+                or math.prod(targets[1].shape[2:]) != 1
+            ):
+                raise ValueError(f'Unsupported indexer target layout for {name}')
+            packed_width = INDEXER_KEY_WIDTH + torch.float32.itemsize
+            if len(targets) == 3 and math.prod(targets[2].shape[2:]) < packed_width:
+                raise ValueError(f'Packed indexer target is too small for {name}')
             return True
-        return (
+        if (
             len(source_sizes) == len(targets) == 1
             and source_sizes[0] == torch.bfloat16.itemsize
             and targets[0].dtype == torch.float8_e4m3fn
-        )
+        ):
+            if math.prod(targets[0].shape[2:]) not in (DSA_KV_WIDTH, DSA_FP8_ROW_BYTES):
+                raise ValueError(f'Unsupported DSA target row width for {name}')
+            return True
+        return False
 
     def map_blocks(self, local: Any, remote: Any, pair: tuple[int, int], request: Any):
         return map_blocks(local, remote, pair, request)
@@ -182,12 +264,14 @@ class DeepSeekV4Converter:
         source_buffers: tuple[torch.Tensor, ...] | list[torch.Tensor],
         target_cache: Any,
         spans: list[tuple[int, int, int, int, int]],
+        staging_storage: torch.Tensor | None = None,
+        stream: Any | None = None,
     ) -> None:
         if not spans:
             return
         sources = tuple(source_buffers)
         targets = tuple(target_cache) if isinstance(target_cache, (list, tuple)) else (target_cache,)
-        with self._staging_lock:
+        with torch.npu.stream(stream) if stream is not None else nullcontext():
             if len(sources) == 2 and len(targets) in (2, 3):
                 if (
                     targets[0].dtype != torch.float8_e4m3fn
@@ -199,12 +283,13 @@ class DeepSeekV4Converter:
                 packed = targets[2] if len(targets) == 3 else combine_cache_components(targets[0], targets[1])
                 if math.prod(packed.shape[2:]) < INDEXER_KEY_WIDTH + torch.float32.itemsize:
                     raise ValueError('Packed indexer target is too small')
-                self._transfer_indexer(sources[0], sources[1], packed, spans)
-                return
-            if len(sources) == len(targets) == 1:
+                self._transfer_indexer(sources[0], sources[1], packed, spans, staging_storage)
+            elif len(sources) == len(targets) == 1:
                 self._transfer_bf16(sources[0], targets[0], spans)
-                return
-        raise ValueError('Unsupported DSA source and target components')
+            else:
+                raise ValueError('Unsupported DSA source and target components')
+        if stream is None and targets[0].device.type == 'npu':
+            _synchronize_device()
 
     def _transfer_bf16(
         self,
@@ -237,14 +322,13 @@ class DeepSeekV4Converter:
             round_scale=True,
             x_scale=1.0,
         )
-        _synchronize_device()
-
     def _transfer_indexer(
         self,
         quant_source: torch.Tensor,
         scale_source: torch.Tensor,
         target: torch.Tensor,
         spans: list[tuple[int, int, int, int, int]],
+        staging_storage: torch.Tensor | None = None,
     ) -> None:
         rows = sum(span[4] for span in spans)
         quant = _view_bytes(quant_source, torch.int8, rows * INDEXER_KEY_WIDTH).view(rows, INDEXER_KEY_WIDTH)
@@ -252,7 +336,10 @@ class DeepSeekV4Converter:
         if not callable(getattr(torch.ops._C_ascend, 'indexer_compress_epilog_v2', None)):
             raise RuntimeError('Missing indexer_compress_epilog_v2 kernel')
         canonical_offset = self.max_batch_rows * (INDEXER_KEY_WIDTH + torch.float16.itemsize)
-        canonical_storage = self.staging[canonical_offset : canonical_offset + rows * INDEXER_CANONICAL_ROW_BYTES]
+        storage = self._staging_states[0].storage if staging_storage is None else staging_storage
+        canonical_storage = storage[
+            canonical_offset : canonical_offset + rows * INDEXER_CANONICAL_ROW_BYTES
+        ]
         canonical = canonical_storage.view(torch.bfloat16).view(rows, INDEXER_KEY_WIDTH)
         batch_tokens = rows
         canonical.copy_(quant.to(torch.float32) * scale.to(torch.float32).view(batch_tokens, 1))
@@ -262,8 +349,6 @@ class DeepSeekV4Converter:
             slot_mapping=_slots(spans, target.shape[1], target.device),
             layout=2,
         )
-        _synchronize_device()
-
 
 def _view_bytes(source: torch.Tensor, dtype: torch.dtype, elements: int) -> torch.Tensor:
     flat = source.reshape(-1)

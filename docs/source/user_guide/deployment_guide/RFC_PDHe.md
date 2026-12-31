@@ -1,5 +1,11 @@
 # RFC 草案：PD 异构 KV 传输设计
 
+> 本文记录目标架构与讨论方案，不代表所有设计对象都已在当前代码中
+> 实现。
+> 当前 Mooncake V2 DeepSeek V4 转换使用 `pd_heterogeneous/converter/` 和
+> `pull_worker.py` 的受支持路线；启用 converter 后，staging 参数由 D 侧
+> consumer 读取。实际支持的缓存格式与限制以用户指南及当前实现为准。
+
 本文为 RFC 讨论准备，介绍 Mooncake V2 上的 PD 异构 KV 传输。目标读者不需要先阅读实现代码，也能理解服务如何启用该特性、布局如何协商、请求如何完成转换，以及接入新模型需要扩展哪些位置。
 
 ## 摘要
@@ -50,7 +56,11 @@ P_MODEL 和 D_MODEL 是 shell 命令中的模型路径占位符，不是 vLLM-As
 
 enable_heterogeneous_kv_transfer 是 kv_connector_extra_config 中的 JSON boolean，不是环境变量。两侧都设置为 true 才会进行版本化布局协商。配置只在一侧开启时，metadata 不完整或不匹配会导致拒绝，不会静默按原始字节格式传输。
 
-可选的 `heterogeneous` 子对象只调整 D 侧 staging 池，不参与握手：`staging_buffer_count`（默认 8，范围 1–32）和 `staging_batch_blocks`（默认 64，范围 1–512）。缺省即保持原有行为；`staging_buffer_count` 为 1 时有效批量降为 1（串行慢路径）。producer 接受并忽略该子对象；类型错误、未知 key 或越界值在启动阶段直接失败；开关未开启时配置被忽略并打印 warning。
+可选的 `heterogeneous` 子对象只调整 D 侧 staging 池，不参与握手：
+`staging_buffer_count`（默认 8，范围 1–32）和 `staging_batch_blocks`（默认 64，
+范围 1–512）。`staging_buffer_count` 为 1 时有效批量降为 1；多个 buffer 允许
+staging 转换与后续 READ 重叠。producer 不需要设置该子对象；consumer 启用
+converter 后，类型错误、未知 key 或越界值会在 worker 初始化阶段报错。
 
 ## 领域模型设计
 
@@ -541,12 +551,9 @@ staging 池的 buffer 数量和每批 block 数由 `kv_connector_extra_config.he
 
 | 关注点 | 当前代码 |
 | --- | --- |
-| V2 connector 与 opt-in | vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/connector.py |
-| cache 注册和 worker metadata | vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py、metadata.py |
-| P 侧 metadata handshake | vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_scheduler.py |
-| D 侧 metadata 和请求 bucket | vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py |
-| layout、offer、plan/strategy contracts | vllm_ascend/distributed/kv_transfer/pd_heterogeneous/transfer_contract.py |
-| cache schema provider 和 route registry | vllm_ascend/distributed/kv_transfer/pd_heterogeneous/cache_schema.py、cache_schemas/、layout_compatibility.py |
-| peer plan 构建 | vllm_ascend/distributed/kv_transfer/pd_heterogeneous/planning.py |
-| 模型专属 plan 与 materializer | vllm_ascend/distributed/kv_transfer/pd_heterogeneous/strategies/ |
-| V2 到 plan 的执行边界 | vllm_ascend/distributed/kv_transfer/pd_heterogeneous/execution.py |
+| V2 connector 与 heterogeneous opt-in | `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/connector.py` |
+| cache 注册和 worker metadata | `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py`、`metadata.py` |
+| P 侧 metadata handshake | `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_scheduler.py` |
+| D 侧请求分桶和 heterogeneous READ 调度 | `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py` |
+| DeepSeek V4 cache 映射和转换 | `vllm_ascend/distributed/kv_transfer/pd_heterogeneous/converter/deepseek_v4.py` |
+| converter 注册与 staging 配置 | `vllm_ascend/distributed/kv_transfer/pd_heterogeneous/converter/registry.py`、`staging_config.py` |

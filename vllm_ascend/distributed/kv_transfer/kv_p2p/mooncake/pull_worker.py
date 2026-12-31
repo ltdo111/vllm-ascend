@@ -1425,6 +1425,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         layer_pair: tuple[int, int],
         transfer_entries: list[tuple[str, list[int], list[int]]],
         session_id: str,
+        pending_events: list[Any],
     ) -> None:
         if self.converter is None:
             raise RuntimeError("Heterogeneous transfer requires a converter")
@@ -1475,33 +1476,41 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             _source_item_size(name, index, shape, length)
             for index, (shape, length) in enumerate(zip(shapes, lengths, strict=True))
         ]
-        staging_buffers = self.converter.staging_buffers(name)
-        if len(staging_buffers) != len(source_sizes):
-            raise ValueError(f"Mooncake component count mismatch for {name}")
         for batch in _span_batches(spans, self.converter.max_source_rows):
-            local_addrs: list[int] = []
-            remote_addrs: list[int] = []
-            transfer_lengths: list[int] = []
-            for base, stride, shape, item_size, staging in zip(
-                bases, strides, shapes, source_sizes, staging_buffers, strict=True
-            ):
-                row_bytes = math.prod(shape[1:]) * item_size
-                cursor = 0
-                for remote_block, remote_offset, _, _, rows in batch:
-                    local_addrs.append(staging.data_ptr() + cursor)
-                    remote_addrs.append(base + remote_block * stride + remote_offset * row_bytes)
-                    transfer_lengths.append(rows * row_bytes)
-                    cursor += rows * row_bytes
-            ret = batch_transfer_sync_read(
-                self.engine,
-                session_id,
-                as_uint64_transfer_array(local_addrs),
-                as_uint64_transfer_array(remote_addrs),
-                as_uint64_transfer_array(transfer_lengths),
-            )
-            if ret < 0:
-                raise RuntimeError(f"Mooncake heterogeneous KV transfer failed: ret={ret}")
-            self.converter.convert(staging_buffers, target, batch)
+            state = self.converter.acquire_staging_buffer()
+            try:
+                staging_buffers = self.converter.staging_buffers(name, state.storage)
+                if len(staging_buffers) != len(source_sizes):
+                    raise ValueError(f"Mooncake component count mismatch for {name}")
+                local_addrs: list[int] = []
+                remote_addrs: list[int] = []
+                transfer_lengths: list[int] = []
+                for base, stride, shape, item_size, staging in zip(
+                    bases, strides, shapes, source_sizes, staging_buffers, strict=True
+                ):
+                    row_bytes = math.prod(shape[1:]) * item_size
+                    cursor = 0
+                    for remote_block, remote_offset, _, _, rows in batch:
+                        local_addrs.append(staging.data_ptr() + cursor)
+                        remote_addrs.append(
+                            base + remote_block * stride + remote_offset * row_bytes
+                        )
+                        transfer_lengths.append(rows * row_bytes)
+                        cursor += rows * row_bytes
+                ret = batch_transfer_sync_read(
+                    self.engine,
+                    session_id,
+                    as_uint64_transfer_array(local_addrs),
+                    as_uint64_transfer_array(remote_addrs),
+                    as_uint64_transfer_array(transfer_lengths),
+                )
+                if ret < 0:
+                    raise RuntimeError(f"Mooncake heterogeneous KV transfer failed: ret={ret}")
+                self.converter.convert(staging_buffers, target, batch, state.storage, state.stream)
+            finally:
+                event = self.converter.release_staging_buffer(state)
+                if event is not None:
+                    pending_events.append(event)
 
     def _execute_heterogeneous_transfers(
         self,
@@ -1514,8 +1523,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
     ) -> None:
         if not transfers or self.converter is None:
             return
+        pending_events: list[Any] = []
         try:
-            with self.converter.staging_lock:
+            try:
                 for layer_pair, entries in transfers:
                     self._transfer_heterogeneous_layer(
                         remote_pcp_rank,
@@ -1524,7 +1534,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         layer_pair,
                         entries,
                         session_id,
+                        pending_events,
                     )
+            finally:
+                for event in pending_events:
+                    event.synchronize()
         except Exception:
             if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
                 invalidate_cached_metadata(
