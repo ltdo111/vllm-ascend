@@ -7,4 +7,3 @@ This section provides an overview of the features implemented in vLLM Ascend. De
 - [Triton JIT warmup on Ascend](triton_jit_warmup.md) — Kernel registration, startup compilation, and validation.
 - [TileLang JIT warmup on Ascend](tilelang_jit_warmup.md) — Kernel registration, startup compilation, graph checks, and validation.
 - [Mooncake PD 异构能力并入 V2 重构设计](mooncake_pd_heterogeneous_v2_refactor.md) - V2 transfer policy、模型 payload/layout strategy 与迁移验收。
-- [Mooncake PD 异构 KV 传输代码速读](mooncake_pd_heterogeneous_v2_code_guide.md) - 快速理解 P/D 数据流、类职责和排障入口。

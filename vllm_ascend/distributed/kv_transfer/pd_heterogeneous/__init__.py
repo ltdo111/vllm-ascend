@@ -1,1 +1,1 @@
-"""Backend-neutral planning and model strategies for PD KV transfer."""
+"""Model-specific converters for heterogeneous PD KV transfer."""
